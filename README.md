@@ -11,7 +11,6 @@ Python 3.10 以降に対応しています。ANSI 24 ビットカラー対応の
 ```sh
 uv run lantern.py         # 雪夜のランタン
 uv run lantern.py --show  # ライトショー
-uv run santa.py           # 湖の上を飛ぶサンタクロース
 ```
 
 `uv` が NumPy を用意します。停止は Ctrl+C です。短い動作確認には `--frames 3` を指定できます。
