@@ -6,8 +6,6 @@
 
 Run with `uv run lantern.py`. Press Ctrl+C to exit.
 """
-from __future__ import annotations
-
 import argparse
 import shutil
 import sys
@@ -16,7 +14,8 @@ import time
 import numpy as np
 
 FPS = 30
-GLYPHS = " .:-+=*#%@"
+GLYPHS = np.array(list(" .:-+=*#%@"))
+FLAKE_GLYPHS = np.array(list(".+*"))
 FLASH_PALETTES = (
     (105, 255, 210),
     (255, 188, 95),
@@ -29,20 +28,27 @@ class Lantern:
         self.cols = cols
         self.rows = rows
         self.step = 2.06 / rows
-        aspect = 0.55
+        self.aspect = 0.55
         self.y, self.x = np.meshgrid(
             (np.arange(rows) + 0.5) * self.step,
-            (np.arange(cols) + 0.5 - cols / 2) * self.step * aspect,
+            (np.arange(cols) + 0.5 - cols / 2) * self.step * self.aspect,
             indexing="ij",
         )
-        self.rng = np.random.default_rng(37)
-        self.grain = self.rng.random((rows, cols))
-        self.flakes = self.rng.random((200, 5))
+        rng = np.random.default_rng(37)
+        self.grain = rng.random((rows, cols))
+        self.flakes = rng.random((200, 5))
         self.build()
 
-    def reset(self):
-        self.ink = np.zeros((self.rows, self.cols, 3))
-        self.letters = np.full((self.rows, self.cols), " ", dtype="<U1")
+    def to_cell(self, sx, sy):
+        """World coordinates to the cells inside the glass, plus the mask of points kept."""
+        cols = np.floor(sx / (self.step * self.aspect) + self.cols / 2).astype(int)
+        rows = np.floor(sy / self.step).astype(int)
+        keep = (cols >= 0) & (cols < self.cols) & (rows >= 0) & (rows < self.rows)
+        keep[keep] = self.glass[rows[keep], cols[keep]]
+        return rows[keep], cols[keep], keep
+
+    def glow(self, cx, cy, spread):
+        return np.exp(-((self.x - cx) ** 2 + (self.y - cy) ** 2) / spread)
 
     def paint(self, mask, color, density=0.6, glyph=None):
         """Lay down an opaque layer with a material-specific glyph density."""
@@ -50,7 +56,7 @@ class Lantern:
         if glyph is None:
             levels = np.broadcast_to(density, mask.shape)
             levels = np.clip((levels * 9 + self.grain * 0.85).astype(int), 1, 9)
-            self.letters[mask] = np.asarray(tuple(GLYPHS))[levels[mask]]
+            self.letters[mask] = GLYPHS[levels[mask]]
         else:
             self.letters[mask] = glyph
 
@@ -64,13 +70,11 @@ class Lantern:
         eaves = ground - height
         roof = eaves - (1 - d) * height * 0.55
         walls = (d < 0.85) & (self.y > eaves) & (self.y < ground)
-        wood = np.stack([
-            110 + 30 * self.grain, 66 + 26 * self.grain, 61 + 20 * self.grain
-        ], axis=-1) * (1 if near else 0.68)
+        wood = ([110, 66, 61] + self.grain[..., None] * [30, 26, 20]) * (1 if near else 0.68)
         self.paint(walls, wood, 0.45 + self.grain * 0.28)
-        self.paint((d < 1) & (self.y >= roof) & (self.y < eaves + self.step), (94, 109, 145), 0.50)
-        self.paint((d < 1) & (self.y >= roof) & (self.y < roof + self.step * 1.55),
-                   (219, 230, 249), 0.79)
+        under_roof = (d < 1) & (self.y >= roof)
+        self.paint(under_roof & (self.y < eaves + self.step), (94, 109, 145), 0.50)
+        self.paint(under_roof & (self.y < roof + self.step * 1.55), (219, 230, 249), 0.79)
         self.paint((abs(self.x - x) < 0.022) & walls & (self.y > ground - height * 0.37),
                    (50, 47, 66), glyph="|")
         self.window(x - width * 0.43, eaves + height * 0.42)
@@ -81,17 +85,17 @@ class Lantern:
         dx = abs(self.x - x)
         self.paint((dx < 0.014) & (u > -0.05) & (u < 0.42), (127, 91, 74), glyph="|")
         # Stacked boughs with snow resting on their upper edges.
+        sunward = np.clip((x - self.x) / width + 0.45, 0, 1)
+        color = (0.60 + sunward * 0.34 + self.grain * 0.19)[..., None] * [75, 167, 147]
         for bottom, top, spread in ((0.08, 0.58, 1), (0.31, 0.81, 0.78), (0.55, 1, 0.54)):
             bound = width * spread * np.clip((top - u) / (top - bottom), 0, 1)
             branch = (u > bottom) & (dx < bound)
-            sunward = np.clip((x - self.x) / width + 0.45, 0, 1)
-            luster = 0.60 + sunward * 0.34 + self.grain * 0.19
-            color = luster[..., None] * [75, 167, 147]
             self.paint(branch, color, 0.5 + self.grain * 0.4)
             self.paint(branch & (dx > bound - self.step * 0.46), (167, 217, 215), 0.64)
 
     def build(self):
-        self.reset()
+        self.ink = np.zeros((self.rows, self.cols, 3))
+        self.letters = np.full((self.rows, self.cols), " ", dtype="<U1")
         x, y = self.x, self.y
         a = abs(x)
         self.windows = []
@@ -102,7 +106,9 @@ class Lantern:
         foot = ((a / 0.86) ** 4 + ((y - 1.83) / 0.12) ** 4) < 1
         crown = ((a / 0.69) ** 4 + ((y - 0.34) / 0.116) ** 4) < 1
         handle = np.hypot(x, (y - 0.252) * 1.08)
-        self.paint((abs(handle - 0.158) < 0.025) & (y < 0.308), (172, 125, 66), glyph="=")
+        handle = (abs(handle - 0.158) < 0.025) & (y < 0.308)
+        self.paint(handle, (172, 125, 66), glyph="=")
+        self.brass_mask = foot | crown | handle
         brass = self.brass()
         self.paint(foot | crown, brass, 0.42 + self.grain * 0.42)
         self.paint(foot & (abs(y - 1.825 - 0.065 * (1 - (x / 0.86) ** 2)) < self.step * 0.50),
@@ -125,14 +131,14 @@ class Lantern:
                        (136, 165, 203), 0.46 + self.grain * 0.25)
         snow_depth = 1.49 + 0.076 * np.sin(x * 4.4 + 1) + 0.02 * np.sin(x * 12)
         snow = np.clip((y - snow_depth) / 0.29, 0, 1)
-        snow_color = np.stack([213 - snow * 119, 229 - snow * 106, 254 - snow * 65], axis=-1)
+        snow_color = [213, 229, 254] - snow[..., None] * [119, 106, 65]
         self.paint(self.glass & (y >= snow_depth), snow_color, 0.76 - snow * 0.28 + self.grain * 0.18)
         self.pine(-0.55, 1.48, 0.44, 0.15)
         self.pine(0.56, 1.52, 0.43, 0.14)
         self.cabin(0.16, 1.43, 0.14, 0.19, False)
         self.cabin(-0.19, 1.56, 0.23, 0.25, True)
         self.pine(0.45, 1.67, 0.61, 0.20)
-        self.roofline = self.letters != " "
+        scenery = self.letters != " "  # stars, brass and everything painted inside the glass
         rim = self.glass & ((self.edge - a < self.step * 1.18) | (y > 1.71))
         self.paint(rim, (116, 149, 188), glyph="/")
         self.paint(rim & (x > 0), (106, 151, 185), glyph="\\")
@@ -142,6 +148,12 @@ class Lantern:
         self.paint(glint & (x < 0) & (y > 0.64) & (y < 0.96), (90, 143, 176), glyph=":")
         self.paint(glint & (x > 0) & (y > 1.16) & (y < 1.40), (84, 126, 153), glyph=":")
         self.base_ink, self.base_letters = self.ink, self.letters
+        # Masks and glows that do not change over time.
+        open_sky = self.glass & ~scenery
+        self.aurora_sky = open_sky & (a < self.edge - self.step * 1.2)
+        self.show_sky = open_sky & (a < self.edge - 0.07) & (y > 0.47)
+        self.reflection = (self.edge - a < 0.08) & self.glass
+        self.window_glows = [(wx, self.glow(wx, wy, 0.0033)) for wx, wy in self.windows]
 
     def brass(self):
         x, y = self.x, self.y
@@ -156,12 +168,10 @@ class Lantern:
         curtain = np.exp(-((y - aurora_y) / 0.105) ** 2)
         curtain *= (0.56 + 0.24 * np.sin(x * 43 + t * 0.4) + 0.18 * self.grain)
         curtain *= np.clip((x + 0.46) * 4, 0, 1)
-        sky = self.glass & ~self.roofline & (curtain > 0.055)
-        sky &= abs(x) < self.edge - self.step * 1.2
+        sky = self.aurora_sky & (curtain > 0.055)
         color = curtain[..., None] * np.array([76, 219, 185]) + [17, 32, 53]
         self.paint(sky, color, 0.05 + curtain * 0.36)
-        for wx, wy in self.windows:
-            glow = np.exp(-((x - wx) ** 2 + (y - wy) ** 2) / 0.0033)
+        for wx, glow in self.window_glows:
             flicker = 0.79 + 0.2 * np.sin(t * 2.1 + wx * 18)
             near = self.glass & (glow > 0.12) & (self.letters != " ")
             self.ink[near] += (glow * flicker)[near, None] * [106, 47, 5]
@@ -169,13 +179,11 @@ class Lantern:
         fx, fy, speed, phase, depth = self.flakes.T
         sx = (fx - 0.5) * 1.57 + 0.046 * np.sin(t * (0.7 + speed) + phase * 6)
         sy = 0.42 + (fy * 1.30 + t * (0.048 + speed * 0.115)) % 1.30
-        col = np.floor(sx / (self.step * 0.55) + self.cols / 2).astype(int)
-        row = (sy / self.step).astype(int)
-        valid = (col >= 0) & (col < self.cols) & (row < self.rows)
-        row, col, depth = row[valid], col[valid], depth[valid]
-        inside = self.glass[row, col] & (abs(x[row, col]) < self.edge[row, col] - self.step)
+        row, col, keep = self.to_cell(sx, sy)
+        depth = depth[keep]
+        inside = abs(x[row, col]) < self.edge[row, col] - self.step
         row, col, depth = row[inside], col[inside], depth[inside]
-        self.letters[row, col] = np.where(depth > 0.9, "*", np.where(depth > 0.56, "+", "."))
+        self.letters[row, col] = FLAKE_GLYPHS[(depth > 0.56).astype(int) + (depth > 0.9)]
         self.ink[row, col] = np.array([104, 139, 184]) + depth[:, None] * [138, 105, 66]
         if show:
             self.light_show(t)
@@ -185,21 +193,20 @@ class Lantern:
         x, y = self.x, self.y
         # A slow base light keeps the glass and scenery legible between bursts.
         pulse = 0.5 + 0.5 * np.sin(t * 2.1)
-        reflection = (self.edge - abs(x) < 0.08) & self.glass
+        reflection = self.reflection
         sweep = np.exp(-((y - (0.5 + (t * 0.43 % 1.2))) / 0.17) ** 2)
         self.ink[reflection] += (sweep * (0.7 + 0.3 * pulse))[reflection, None] * [65, 130, 155]
-        brass = (self.base_ink[..., 0] > 75) & (self.base_ink[..., 2] < 75) & ~self.glass
+        brass = self.brass_mask
         luster = np.exp(-((x - 0.78 * np.sin(t * 1.7) + y * 0.16) / 0.24) ** 2)
         self.ink[brass] += (0.22 + 0.78 * luster[brass, None]) * [110, 77, 24]
 
         # Woven aurora bands change hue along their crest and leave the foreground clear.
-        sky = self.glass & ~self.roofline & (abs(x) < self.edge - 0.07) & (y > 0.47)
-        sky &= self.letters != "*"
+        sky = self.show_sky & (self.letters != "*")
+        folds = (0.5 + 0.5 * np.sin(x * 67 + np.sin(x * 15 - t * 0.72) * 3)) ** 0.58
         for index, hue in enumerate(((74, 255, 196), (160, 122, 255), (88, 170, 255))):
             ridge = 0.70 + index * 0.07 + 0.115 * np.sin(x * 4.7 - t * 0.72 + index * 0.71)
             ridge += 0.045 * np.sin(x * 8.1 + t * 0.56 + index)
             distance = (y - ridge) / (0.027 + index * 0.009)
-            folds = (0.5 + 0.5 * np.sin(x * 67 + np.sin(x * 15 - t * 0.72) * 3)) ** 0.58
             veil = np.exp(-distance ** 2) * (0.48 + 0.52 * folds)
             veil += np.exp(-np.maximum(distance, 0) * 0.8) * (distance > 0) * 0.20 * folds
             veil *= np.clip((x + 0.22 - index * 0.09) / 0.36, 0, 1)
@@ -231,7 +238,7 @@ class Lantern:
         color = np.asarray(FLASH_PALETTES[hue])
         progress = age / 1.85
         decay = (1 - progress) ** 0.8
-        glow = np.exp(-((self.x - cx) ** 2 + (self.y - cy) ** 2) / 0.023)
+        glow = self.glow(cx, cy, 0.023)
         lit = self.glass & (glow > 0.10) & (self.letters != " ")
         self.ink[lit] += glow[lit, None] * color * (0.7 * np.exp(-age * 4))
         rays = np.arange(24)
@@ -242,12 +249,7 @@ class Lantern:
             radius = size * (1 - np.exp(-u * 4.5)) * velocity
             sx = cx + radius * np.cos(theta)
             sy = cy + radius * np.sin(theta) + 0.10 * u ** 2
-            cols = (sx / (self.step * 0.55) + self.cols / 2).astype(int)
-            rows = (sy / self.step).astype(int)
-            inside = (cols >= 0) & (cols < self.cols) & (rows >= 0) & (rows < self.rows)
-            rows, cols = rows[inside], cols[inside]
-            glass = self.glass[rows, cols]
-            rows, cols = rows[glass], cols[glass]
+            rows, cols, _ = self.to_cell(sx, sy)
             self.letters[rows, cols] = glyph
             self.ink[rows, cols] = color * (light * decay)
 
